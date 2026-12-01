@@ -28,7 +28,9 @@ def _norm_owner(value):
     if "@" in authority:
         raise ValueError("invalid group")
     host, colon, port = authority.partition(":")
-    host = host.strip(".").lower()
+    host = host.lower()
+    if host.endswith("."):
+        host = host[:-1]
     if not host or any(not label or len(label) > 63 for label in host.split(".")):
         raise ValueError("invalid group")
     if not colon:
@@ -38,6 +40,8 @@ def _norm_owner(value):
     number = int(port)
     if not 0 < number < 65536:
         raise ValueError("invalid group")
+    if number == 443:
+        return "https://" + host
     return "https://" + host + ":" + str(number)
 
 
@@ -52,7 +56,7 @@ def _check_name(name):
 
 def key_of(owner, name):
     """Return the auction key of one interest group."""
-    return _norm_owner(owner) + "/" + _check_name(name)
+    return _norm_owner(owner) + "/" + _check_name(name).lower()
 
 
 def parse_group(raw):
@@ -77,6 +81,9 @@ def parse_group(raw):
         if field not in GROUP_PARAMS:
             warnings.append("unknown:" + field)
             continue
+        if field in seen:
+            warnings.append("duplicate:" + field)
+            continue
         seen[field] = value.strip()
     if "exp" not in seen:
         raise ValueError("invalid group")
@@ -86,7 +93,7 @@ def parse_group(raw):
     ads = 1
     if "ads" in seen:
         text = seen["ads"]
-        if text.isascii() and text.isdigit() and 1 <= int(text) <= 24:
+        if text.isascii() and text.isdigit() and 1 <= int(text) <= MAX_ADS:
             ads = int(text)
         else:
             warnings.append("ads-invalid")
@@ -122,17 +129,19 @@ def parse_bid(raw):
     ad = fields["ad"]
     if not ad.startswith("ad-") or not (ad[3:].isascii() and ad[3:].isdigit()):
         raise ValueError("invalid bid")
-    if not 0 < int(ad[3:]) < 1000:
+    if int(ad[3:]) < 1:
         raise ValueError("invalid bid")
     amount = fields["bid"]
     if not (amount.isascii() and amount.isdigit()):
         raise ValueError("invalid bid")
     value = int(amount)
+    if not 1 <= value <= MAX_BID:
+        raise ValueError("invalid bid")
     return {"key": key_of(owner, name), "ad": ad, "bid": value}
 
 
 def _is_stale(deadline, now):
-    return now >= deadline
+    return now > deadline
 
 
 def _check_state(state):
@@ -161,7 +170,7 @@ def eligible(state, bid, now):
     codes = []
     if _is_stale(group["expires_at"], now):
         codes.append("group-expired")
-    if group["spent"] > group["ads"]:
+    if group["spent"] >= group["ads"]:
         codes.append("ad-budget-exhausted")
     return {"ok": not codes, "codes": sorted(codes)}
 
@@ -199,7 +208,7 @@ def auction(state, bids, now):
         else:
             raise ValueError("invalid bids")
     checked = [(bid, eligible(state, bid, now)) for bid in parsed]
-    live = [bid for bid, verdict in checked]
+    live = [bid for bid, verdict in checked if verdict["ok"]]
     audience = {}
     for bid in live:
         audience.setdefault(bid["ad"], set()).add(bid["key"])
@@ -223,10 +232,12 @@ def auction(state, bids, now):
             "reports": tuple(reports),
             "codes": ["no-eligible-bids"],
         }
-    final.sort(key=lambda bid: -bid["bid"])
+    final.sort(key=lambda bid: (-bid["bid"], bid["key"]))
     winner = final[0]
     runner = final[1] if len(final) > 1 else None
-    price = winner["bid"]
+    price = runner["bid"] if runner is not None else 1
+    if price < 1:
+        price = 1
     new = _copy(state)
     new["groups"][winner["key"]]["spent"] += 1
     new["wins"][winner["key"]] = new["wins"].get(winner["key"], 0) + 1
